@@ -231,6 +231,26 @@ export default function (pi: ExtensionAPI): void {
 
   const initialCatalog = getCurrentAntigravityCatalog();
 
+  const discoverProviderCatalog = async (signal?: AbortSignal) => {
+    const discovered = await discoverAcpModels({
+      cwd: acpManager.ui.context?.cwd,
+      signal,
+    });
+    const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
+    const changed = discovered.catalog.models.length > 0;
+    if (changed) applyAntigravityCatalog(next);
+    return { next, changed };
+  };
+
+  const providerModels = (models: typeof initialCatalog.models) =>
+    models.map((m) => ({
+      ...m,
+      type: "chat" as const,
+      api: ANTIGRAVITY_API,
+      provider: PROVIDER_ID,
+      baseUrl: ACP_BASE_URL,
+    }));
+
   const refreshModelsHandler = async (context: RefreshModelsContext) => {
     if (!context.allowNetwork || context.signal?.aborted) {
       if (context.stored?.models?.length) {
@@ -240,29 +260,27 @@ export default function (pi: ExtensionAPI): void {
       }
       return [...getCurrentAntigravityCatalog().models];
     }
-    const discovered = await discoverAcpModels({
-      cwd: acpManager.ui.context?.cwd,
-      signal: context.signal,
-    });
-    const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
-    if (discovered.catalog.models.length > 0) {
-      applyAntigravityCatalog(next);
-      if (typeof context.publish === "function") {
-        await context.publish({
-          persist: {
-            models: next.models.map((m) => ({
-              ...m,
-              type: "chat" as const,
-              api: ANTIGRAVITY_API,
-              provider: PROVIDER_ID,
-              baseUrl: ACP_BASE_URL,
-            })),
-            checkedAt: Date.now(),
-          },
-        });
-      }
+    const { next, changed } = await discoverProviderCatalog(context.signal);
+    if (changed && typeof context.publish === "function") {
+      await context.publish({
+        persist: {
+          models: providerModels(next.models),
+          checkedAt: Date.now(),
+        },
+      });
     }
     return [...next.models];
+  };
+
+  // Oh My Pi's ModelRegistry ignores the Pi `refreshModels` hook and instead
+  // discovers extension-provider models through `fetchDynamicModels`.
+  const ompDynamicModels = async () => {
+    try {
+      const { next } = await discoverProviderCatalog();
+      return providerModels(next.models);
+    } catch {
+      return providerModels(getCurrentAntigravityCatalog().models);
+    }
   };
 
   const providerConfig = {
@@ -272,6 +290,7 @@ export default function (pi: ExtensionAPI): void {
     apiKey: ACP_AUTH_SENTINEL,
     models: [...initialCatalog.models],
     refreshModels: refreshModelsHandler,
+    fetchDynamicModels: ompDynamicModels,
     oauth: {
       name: PROVIDER_NAME,
       // Antigravity access is quota-backed by the user's official `agy` CLI account.
